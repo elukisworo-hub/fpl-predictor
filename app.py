@@ -109,6 +109,29 @@ def load(folder):
     return bs, fx, hist
 
 
+def fx_done(f):
+    """Laga sudah selesai dimainkan (skor ada), walau bonus poin belum dikonfirmasi FPL."""
+    return bool(f["finished"] or f.get("finished_provisional"))
+
+
+def settled_gw(bs, fx):
+    """Gameweek terakhir yang semua lagannya sudah selesai. Poinnya bisa masih sementara."""
+    by = defaultdict(list)
+    for f in fx:
+        if f["event"]:
+            by[f["event"]].append(fx_done(f))
+    best = 0
+    for e in bs["events"]:
+        if e["finished"] or (by[e["id"]] and all(by[e["id"]])):
+            best = max(best, e["id"])
+    return best
+
+
+def is_provisional(e):
+    """Poin gameweek ini belum final: FPL belum menandainya selesai dan diperiksa."""
+    return not (e["finished"] and e.get("data_checked", e["finished"]))
+
+
 def pois_floor_half(lam):
     """E[floor(X/2)] untuk X ~ Poisson(lam)."""
     tot, p = 0.0, math.exp(-lam)
@@ -130,7 +153,7 @@ def team_model(fx, hist, asof):
                 xg[(h["fixture"], team)] += float(h["expected_goals"])
     games = []  # (home, away, g_home, g_away)
     for f in fx:
-        if f["event"] and f["event"] <= asof and f["finished"]:
+        if f["event"] and f["event"] <= asof and fx_done(f):
             gh = TEAM_XG * xg[(f["id"], f["team_h"])] + (1 - TEAM_XG) * f["team_h_score"]
             ga = TEAM_XG * xg[(f["id"], f["team_a"])] + (1 - TEAM_XG) * f["team_a_score"]
             games.append((f["team_h"], f["team_a"], gh, ga))
@@ -178,7 +201,7 @@ def player_rates(bs, fx, hist, asof):
     past = bs.get("_past", {})
     team_rounds = defaultdict(list)  # team -> daftar fixture id selesai, urut waktu
     for f in sorted(fx, key=lambda f: f["kickoff_time"] or ""):
-        if f["event"] and f["event"] <= asof and f["finished"]:
+        if f["event"] and f["event"] <= asof and fx_done(f):
             team_rounds[f["team_h"]].append(f["id"]); team_rounds[f["team_a"]].append(f["id"])
     raw = {}
     clip = lambda v, hi=1.0: max(0.0, min(hi, v))
@@ -381,7 +404,8 @@ def build(bs, fx, hist, asof, out):
             br=[round(b.get(k, 0), 2) for k in ("main", "gol", "assist", "cs", "lain")],
         ))
     data = dict(
-        updated=max(f["kickoff_time"] for f in fx if f["finished"]),
+        updated=max(f["kickoff_time"] for f in fx if fx_done(f)),
+        settled=dict(gw=asof, prov=is_provisional(events[asof])),
         gws=[dict(id=g, deadline=events[g]["deadline_time"]) for g in gws],
         teams=teams, players=players,
     )
@@ -390,7 +414,7 @@ def build(bs, fx, hist, asof, out):
     for a in range(max(4, asof - 8), asof):
         pr, *_ = predict(bs, fx, hist, a, 1, use_avail=False)
         g = a + 1
-        hgws.append(dict(id=g, avg=events[g]["average_entry_score"], top=events[g]["highest_score"]))
+        hgws.append(dict(id=g, avg=events[g]["average_entry_score"], top=events[g]["highest_score"], prov=is_provisional(events[g])))
         for e in bs["elements"]:
             hs = [h for h in hist[e["id"]] if h["round"] == g]
             hp[e["id"]].append([round(pr[e["id"]][0]["xp"], 1), sum(h["total_points"] for h in hs),
@@ -636,7 +660,7 @@ def hist_row(c, ids, j):
     b = best_xi(ids, c.hpred[j], c.pos)
     act = sum(c.hact[j][i] for i in b["xi"]) + (c.hact[j][b["cap"]] if b["cap"] is not None else 0)
     return dict(gw=c.H[j]["id"], pred=b["tot"], act=act, cap=b["cap"],
-                cap_pts=c.hact[j][b["cap"]] if b["cap"] is not None else 0, avg=c.H[j]["avg"])
+                cap_pts=c.hact[j][b["cap"]] if b["cap"] is not None else 0, avg=c.H[j]["avg"], prov=c.H[j].get("prov", False))
 
 # ===== tampilan =====
 st.set_page_config(page_title="Prediksi Poin FPL", page_icon="⚽", layout="wide")
@@ -659,11 +683,11 @@ def load_ctx():
         bs, fx, hist = load(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    done = [e["id"] for e in bs["events"] if e["finished"]]
-    if not done:
+    asof = settled_gw(bs, fx)
+    if not asof:
         raise RuntimeError("Belum ada gameweek yang selesai, jadi belum ada data untuk diprediksi.")
-    c = Ctx(build(bs, fx, hist, max(done), None))
-    c.cur = next((e["id"] for e in bs["events"] if e["is_current"]), max(done))
+    c = Ctx(build(bs, fx, hist, asof, None))
+    c.cur = next((e["id"] for e in bs["events"] if e["is_current"]), asof)
     c.fetched, c.missing = time.time(), total - ok
     return c
 
@@ -772,9 +796,10 @@ def history(rows):
         st.caption("Belum ada gameweek yang bisa dibandingkan.")
         return
     df = pd.DataFrame(rows)
-    long = pd.DataFrame([dict(GW=f"GW{r['gw']}", Seri=name, Poin=round(r[k], 1)) for r in rows
+    lab = lambda r: f"GW{r['gw']}" + ("*" if r.get("prov") else "")
+    long = pd.DataFrame([dict(GW=lab(r), Seri=name, Poin=round(r[k], 1)) for r in rows
                          for k, name in (("pred", "Prediksi"), ("act", "Aktual"), ("avg", "Rata-rata FPL"))])
-    order = [f"GW{r['gw']}" for r in rows]
+    order = [lab(r) for r in rows]
     dom = ["Prediksi", "Aktual", "Rata-rata FPL"]
     ch = alt.Chart(long).mark_line(point=True, strokeWidth=2).encode(
         x=alt.X("GW:N", sort=order, title=None, axis=alt.Axis(labelAngle=0)),
@@ -784,12 +809,15 @@ def history(rows):
         tooltip=["GW", "Seri", "Poin"]).properties(height=240)
     st.altair_chart(ch, width="stretch")
     tab = pd.DataFrame({
-        "GW": [f"GW{r['gw']}" for r in rows], "Prediksi": [round(r["pred"], 1) for r in rows], "Aktual": [r["act"] for r in rows],
+        "GW": [lab(r) for r in rows], "Prediksi": [round(r["pred"], 1) for r in rows], "Aktual": [r["act"] for r in rows],
         "Selisih": [round(r["act"] - r["pred"], 1) for r in rows],
         "Kapten (poin)": [f"{P[r['cap']]['n']} ({r['cap_pts']})" if r["cap"] is not None else "–" for r in rows],
         "Rata-rata FPL": [r["avg"] for r in rows]})
     tab.loc[len(tab)] = ["Total", round(df["pred"].sum(), 1), int(df["act"].sum()), round(df["act"].sum() - df["pred"].sum(), 1), "", int(df["avg"].sum())]
     st.dataframe(tab, hide_index=True, width="stretch")
+    if any(r.get("prov") for r in rows):
+        st.caption("* Belum final: semua laga gameweek ini sudah selesai, tetapi poin (termasuk bonus) dan rata-rata FPL masih sementara dan bisa berubah "
+                   "sampai FPL mengonfirmasinya. Total di atas sudah menghitung angka sementara itu.")
 
 
 # ---------- keadaan & bilah samping ----------
@@ -887,6 +915,12 @@ st.session_state["squad"] = [i for i in st.session_state["squad"] if i in P]
 with st.sidebar:
     st.title("Prediksi Poin FPL")
     st.caption(f"Gameweek {GW0} · batas waktu {wib(D['gws'][0]['deadline'])}")
+    sett = D.get("settled") or {}
+    if datetime.utcnow() > datetime.fromisoformat(D["gws"][0]["deadline"].replace("Z", "")):
+        st.info(f"Batas waktu GW{GW0} sudah lewat dan laganya masih berlangsung. Setelah semua laganya selesai, aplikasi beralih ke prediksi GW{GW0 + 1}, "
+                f"dan poin GW{GW0} masuk ke riwayat dengan tanda * (sementara).")
+    elif sett.get("prov"):
+        st.info(f"Semua laga GW{sett['gw']} sudah selesai. Poinnya masih sementara (ditandai * di riwayat) sampai FPL mengonfirmasi bonus.")
     HZ = sorted({1, min(3, NG), NG})
     hz = st.radio("Rentang prediksi", HZ, format_func=lambda n: f"GW{GW0}" if n == 1 else f"{n} GW", horizontal=True)
     st.divider()
@@ -1159,6 +1193,8 @@ Kekuatan tiap klub dihitung dari gol dan xG semua laga yang sudah selesai, dises
                                    "Galat rata-rata": bt["mae"], "Poin 30 teratas": bt["top"]}), hide_index=True)
     else:
         st.write("Uji mundur baru tersedia setelah gameweek 5.")
+    st.write("Poin aktual di riwayat masuk begitu semua laga satu gameweek selesai, dan ditandai * selama masih sementara. "
+             "Poin menjadi final setelah FPL menyelesaikan dan memeriksa gameweek itu, biasanya beberapa jam sampai sekitar satu hari setelah laga terakhir.")
     st.write("Poin FPL sangat acak dari pekan ke pekan. xP paling berguna untuk membandingkan pilihan, bukan menebak skor persis. "
              "Model tidak tahu rotasi, taktik baru, atau kabar yang belum masuk ke data FPL.")
     st.caption("Sumber data: API resmi Fantasy Premier League. Bukan produk resmi Premier League.")
